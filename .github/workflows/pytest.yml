@@ -164,6 +164,7 @@ jobs:
     runs-on: ${{ inputs.platform }}
     defaults:
       run:
+        shell: bash
         working-directory: ${{ inputs.working-directory }}
     steps:
 
@@ -309,6 +310,7 @@ jobs:
         target: ${{ fromJson(inputs.targets) }}
     defaults:
       run:
+        shell: bash
         working-directory: ${{ inputs.working-directory }}
     steps:
       - uses: actions/checkout@v6

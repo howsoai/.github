@@ -88,6 +88,7 @@ jobs:
     permissions: write-all
     defaults:
       run:
+        shell: bash
         working-directory: ${{ inputs.working-directory }}
     env:
       GH_TOKEN: ${{ github.token }}
@@ -318,6 +319,7 @@ jobs:
     permissions: write-all
     defaults:
       run:
+        shell: bash
         working-directory: ${{ inputs.working-directory }}
     env:
       GH_TOKEN: ${{ github.token }}
