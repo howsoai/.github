@@ -7,11 +7,19 @@ on:
         description: A whitespace separated list of Howso package dependencies [DEPRECATED].
         type: string
         required: false
+      working-directory:
+        description: Directory, relative to the repository root, that holds the Python project and its lockfile.
+        type: string
+        required: false
+        default: "."
 
 jobs:
 
   scan-pull-request:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
     outputs:
       changes: ${{ steps.check-requirements.outputs.changes }}
     steps:

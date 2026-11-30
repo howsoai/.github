@@ -44,7 +44,7 @@ on:
         default: "setuptools"
       constraints-file:
         description: >-
-          Path, relative to the repository root, of a pip constraints file passed with -c to every
+          Path, relative to working-directory, of a pip constraints file passed with -c to every
           requirements-<version>[-dev].txt compile. Use python_version environment markers to give
           each Python version its own constraints. Affects only the generated lockfiles, never the
           package metadata. Supported with the setuptools and uv build systems.
@@ -67,6 +67,14 @@ on:
         type: string
         required: false
         default: ""
+      working-directory:
+        description: >-
+          Directory, relative to the repository root, that holds the Python project (pyproject.toml or
+          requirements.in, bin/build.sh). Lockfiles and LICENSE-3RD-PARTY.txt are generated and committed
+          there.
+        type: string
+        required: false
+        default: "."
 
 env:
   # The standard bin/build.sh line that installs requirements-<version>-dev.txt, for example
@@ -78,6 +86,9 @@ jobs:
   check-requirements:
     runs-on: ubuntu-latest
     permissions: write-all
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
     env:
       GH_TOKEN: ${{ github.token }}
     outputs:
@@ -305,6 +316,9 @@ jobs:
     if: needs.check-requirements.outputs.changes != '' || inputs.force-rebuild == true
     runs-on: platform-ubuntu-runner-small
     permissions: write-all
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:

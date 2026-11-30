@@ -68,6 +68,13 @@ on:
         type: boolean
         required: false
         default: false
+      working-directory:
+        description: >-
+          Directory, relative to the repository root, that holds the Python project. A pyproject.toml or
+          setup.py there makes the version PEP 440 compliant.
+        type: string
+        required: false
+        default: "."
     outputs:
       upstream-details:
         value: ${{ jobs.set-metadata.outputs.upstream-details }}
@@ -667,6 +674,7 @@ jobs:
       - name: Format version string
         if: steps.set-pr-version.outputs.version != '' || steps.set-branch-version.outputs.version != ''
         id: format-version
+        working-directory: ${{ inputs.working-directory }}
         run: |
           if [[ -n "${{ steps.set-pr-version.outputs.version }}" ]]; then
             echo "Found PR version..."

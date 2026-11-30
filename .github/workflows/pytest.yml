@@ -144,6 +144,14 @@ on:
         description: Whether to allow the unit testing step to continue on error/failure.
         type: boolean
         default: false
+      working-directory:
+        description: >-
+          Directory, relative to the repository root, that holds the Python project (pyproject.toml,
+          bin/build.sh). Every run step executes there, so config-fp, traces-fp, targets and
+          doctest-modules are relative to it as well.
+        type: string
+        required: false
+        default: "."
 
 defaults:
   run:
@@ -154,6 +162,9 @@ jobs:
     if: inputs.enable-ruff
     name: Ruff check (${{ inputs.python-version }}, ${{ inputs.platform-pretty }})
     runs-on: ${{ inputs.platform }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
     steps:
 
       - uses: actions/checkout@v6
@@ -296,6 +307,9 @@ jobs:
       fail-fast: false
       matrix:
         target: ${{ fromJson(inputs.targets) }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -856,7 +870,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: "traces-${{ inputs.platform-pretty }}-${{ inputs.python-version }}-${{ inputs.config-pretty }}"
-          path: ${{ inputs.traces-fp }}
+          path: ${{ inputs.working-directory }}/${{ inputs.traces-fp }}
 
       - name: Upload JUnit XML
         if: inputs.junit-upload && always()
@@ -864,7 +878,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: "results-XML-${{ inputs.platform-pretty }}-${{ inputs.python-version }}-${{ inputs.config-pretty }}"
-          path: 'junit/test-results.xml'
+          path: ${{ inputs.working-directory }}/junit/test-results.xml
 
       - name: Create environment repro script
         id: create-script
@@ -894,5 +908,5 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: env-repro-${{ inputs.config-pretty}}-${{ inputs.python-version }}
-          path: ./setup.sh
+          path: ${{ inputs.working-directory }}/setup.sh
           overwrite: true
