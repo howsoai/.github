@@ -357,6 +357,45 @@ jobs:
         with:
           python-version: ${{ inputs.license-python-version }}
 
+      - name: Write pylock helper
+        if: needs.check-requirements.outputs.lock-format == 'pylock'
+        run: |
+          cat > "$RUNNER_TEMP/pylock_pins.py" <<'EOF'
+          import sys
+
+          try:
+              import tomllib
+          except ImportError:
+              from pip._vendor import tomli as tomllib
+
+          # Usage: pylock_pins.py [--markers] LOCKFILE
+          # Prints one pin per line for the packages of the pylock.toml-format LOCKFILE, reading only the
+          # file. Packages without a version are skipped.
+          #   default:   name==version for each package whose marker is absent or holds for this
+          #              interpreter and operating system; pip is left out.
+          #   --markers: every package, pip included, as name==version, followed by " ; <marker>" when
+          #              the package has a marker; markers are written as they appear, not evaluated.
+          args = sys.argv[1:]
+          with_markers = "--markers" in args
+          lockfile = [arg for arg in args if arg != "--markers"][0]
+          if not with_markers:
+              try:
+                  from packaging.markers import Marker
+              except ImportError:
+                  from pip._vendor.packaging.markers import Marker
+          with open(lockfile, "rb") as f:
+              packages = tomllib.load(f).get("packages", [])
+          for package in packages:
+              if "version" not in package:
+                  continue
+              pin = f"{package['name']}=={package['version']}"
+              marker = package.get("marker")
+              if with_markers:
+                  print(f"{pin} ; {marker}" if marker else pin)
+              elif package["name"] != "pip" and (marker is None or Marker(marker).evaluate({"extra": ""})):
+                  print(pin)
+          EOF
+
       - name: Compile pylock.toml
         if: needs.check-requirements.outputs.lock-format == 'pylock'
         env:
@@ -364,6 +403,7 @@ jobs:
           PYTHON_VERSIONS: ${{ inputs.python-versions }}
           EXTRAS: ${{ inputs.extras }}
           INPUTS_HASH: ${{ needs.check-requirements.outputs.inputs-hash }}
+          RUNTIME_LOCK: ${{ inputs.runtime-lock }}
           UV_INDEX_JFROG_USERNAME: ${{ secrets.ARTIFACTORY_ACCESS_USER }}
           UV_INDEX_JFROG_PASSWORD: ${{ secrets.JFROG_ACCESS_TOKEN }}
         run: |
@@ -375,9 +415,11 @@ jobs:
           # package, as pip does; Artifactory also holds unrelated old versions of some PyPI package
           # names. Its credentials come from the UV_INDEX_JFROG_* variables, so the index URL written
           # into pylock.toml carries none.
+          index_args=()
           if [[ -n "$UV_INDEX_JFROG_PASSWORD" ]]; then
-            args+=(--index "jfrog=https://dpbuild.jfrog.io/artifactory/api/pypi/pypi-edge/simple" --index-strategy unsafe-best-match)
+            index_args=(--index "jfrog=https://dpbuild.jfrog.io/artifactory/api/pypi/pypi-edge/simple" --index-strategy unsafe-best-match)
           fi
+          args+=("${index_args[@]}")
           for extra in $EXTRAS; do
             args+=(--extra "$extra")
           done
@@ -395,7 +437,33 @@ jobs:
             echo "::error::pylock.toml contains the Artifactory access token; refusing to commit it"
             exit 1
           fi
-          # pylock.toml is the only lockfile in this format
+          if [[ "$RUNTIME_LOCK" == "true" ]]; then
+            # pylock.runtime.toml holds only the runtime dependencies, each at the version pylock.toml
+            # pins for the same markers
+            python "$RUNNER_TEMP/pylock_pins.py" --markers pylock.toml > "$RUNNER_TEMP/pylock-markers-pins.txt"
+            uv pip compile pyproject.toml --universal --python-version "$python_floor" "${index_args[@]}" \
+              -c "$RUNNER_TEMP/pylock-markers-pins.txt" --upgrade -o pylock.runtime.toml \
+              --custom-compile-command "uv pip compile pyproject.toml --universal --python-version $python_floor -c <pins from pylock.toml> -o pylock.runtime.toml"
+            if [[ -n "$UV_INDEX_JFROG_PASSWORD" ]] && grep -qF "$UV_INDEX_JFROG_PASSWORD" pylock.runtime.toml; then
+              echo "::error::pylock.runtime.toml contains the Artifactory access token; refusing to commit it"
+              exit 1
+            fi
+            python - pylock.toml pylock.runtime.toml <<'EOF'
+          import sys, tomllib
+
+          def pins(path):
+              with open(path, "rb") as f:
+                  packages = tomllib.load(f).get("packages", [])
+              return {(p["name"], p["version"]) for p in packages if "version" in p}
+
+          extra = pins(sys.argv[2]) - pins(sys.argv[1])
+          if extra:
+              listing = ", ".join(f"{name}=={version}" for name, version in sorted(extra))
+              print(f"::error::pylock.runtime.toml pins versions that pylock.toml does not: {listing}")
+              sys.exit(1)
+          EOF
+          fi
+          # The pylock files are the only lockfiles in this format
           rm -f requirements-[0-9]*.txt
           if [[ -f bin/build.sh ]]; then
             sed -E -i "s#${BUILD_SH_REQUIREMENTS_INSTALL}#\1python -m pip install -r pylock.toml#" bin/build.sh
@@ -407,6 +475,8 @@ jobs:
 
       - name: Generate third-party licenses (pylock)
         if: needs.check-requirements.outputs.lock-format == 'pylock'
+        env:
+          RUNTIME_LOCK: ${{ inputs.runtime-lock }}
         run: |
           rm -f ./LICENSE-3RD-PARTY.txt
           # The license file covers the runtime dependencies (project.dependencies) and their dependencies
@@ -425,29 +495,13 @@ jobs:
           if [[ -n "${{ secrets.JFROG_ACCESS_TOKEN }}" ]]; then
             export PIP_EXTRA_INDEX_URL="https://${{ secrets.ARTIFACTORY_ACCESS_USER }}:${{ secrets.JFROG_ACCESS_TOKEN }}@dpbuild.jfrog.io/artifactory/api/pypi/pypi-edge/simple"
           fi
-          # Constrain the runtime install to the versions pylock.toml pins for this Python
-          "$venv_bin/python" - pylock.toml > "$RUNNER_TEMP/pylock-pins.txt" <<'EOF'
-          import sys
-          try:
-              import tomllib
-          except ImportError:
-              from pip._vendor import tomli as tomllib
-          try:
-              from packaging.markers import Marker
-          except ImportError:
-              from pip._vendor.packaging.markers import Marker
-
-          # Print name==version for every package in the pylock.toml at argv[1] whose marker matches this
-          # interpreter and platform, reading only the file. pip is left out.
-          with open(sys.argv[1], "rb") as f:
-              packages = tomllib.load(f)["packages"]
-          for package in packages:
-              if package["name"] == "pip" or "version" not in package:
-                  continue
-              marker = package.get("marker")
-              if marker is None or Marker(marker).evaluate({"extra": ""}):
-                  print(f"{package['name']}=={package['version']}")
-          EOF
+          # Constrain the runtime install to the versions the license lock pins for this Python:
+          # pylock.runtime.toml when runtime-lock is set, else pylock.toml
+          license_lock=pylock.toml
+          if [[ "$RUNTIME_LOCK" == "true" ]]; then
+            license_lock=pylock.runtime.toml
+          fi
+          "$venv_bin/python" "$RUNNER_TEMP/pylock_pins.py" "$license_lock" > "$RUNNER_TEMP/pylock-pins.txt"
           "$venv_bin/python" -m pip install -r "$RUNNER_TEMP/runtime.in" -c "$RUNNER_TEMP/pylock-pins.txt"
           # Do not include Howso software in the 3rd party license file
           "$venv_bin/python" -m pip uninstall amalgam-lang howso-engine howso-synthesizer howso-validator howso-validator-enterprise howso-visuals howso-openapi-client -y
@@ -661,15 +715,22 @@ jobs:
         id: commit-changes
         env:
           LOCK_FORMAT: ${{ needs.check-requirements.outputs.lock-format }}
+          RUNTIME_LOCK: ${{ inputs.runtime-lock }}
         run: |
           git pull
           if [ -n "$(git status --porcelain)" ]; then
             echo "Changes to pip requirements or third-party licenses detected. Making a new commit..."
             git config user.name "howso-automation"
             git config user.email "support@howso.com"
-            git add *.txt
+            # A project with no runtime dependencies has no license file
+            if compgen -G '*.txt' > /dev/null; then
+              git add -- *.txt
+            fi
             if [[ "$LOCK_FORMAT" == "pylock" ]]; then
               git add pylock.toml
+              if [[ "$RUNTIME_LOCK" == "true" ]]; then
+                git add pylock.runtime.toml
+              fi
               if [[ -f bin/build.sh ]]; then
                 git add bin/build.sh
               fi
