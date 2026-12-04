@@ -75,6 +75,15 @@ on:
         type: string
         required: false
         default: "."
+      runtime-lock:
+        description: >-
+          When lock-format is pylock, also compile pylock.runtime.toml, a lock of only the
+          pyproject.toml runtime dependencies at the versions pylock.toml pins, for installing into
+          images. It is committed next to pylock.toml and the license file is generated from it.
+          Ignored with lock-format requirements.
+        type: boolean
+        required: false
+        default: false
 
 env:
   # The standard bin/build.sh line that installs requirements-<version>-dev.txt, for example
@@ -107,6 +116,7 @@ jobs:
         id: lock-format
         env:
           LOCK_FORMAT: ${{ inputs.lock-format || vars.PYTHON_LOCK_FORMAT || 'requirements' }}
+          RUNTIME_LOCK: ${{ inputs.runtime-lock }}
         run: |
           if [[ "$LOCK_FORMAT" != "requirements" && "$LOCK_FORMAT" != "pylock" ]]; then
             echo "::error::lock-format must be 'requirements' or 'pylock', got '$LOCK_FORMAT'"
@@ -117,6 +127,9 @@ jobs:
           if [[ "$LOCK_FORMAT" == "pylock" && ! -e pyproject.toml && -e requirements.in ]]; then
             echo "::notice::No pyproject.toml found; using lock-format requirements for requirements.in"
             LOCK_FORMAT=requirements
+          fi
+          if [[ "$LOCK_FORMAT" == "requirements" && "$RUNTIME_LOCK" == "true" ]]; then
+            echo "::warning::runtime-lock applies only to lock-format pylock and is ignored"
           fi
           echo "Lock format: $LOCK_FORMAT"
           echo "format=$LOCK_FORMAT" >> "$GITHUB_OUTPUT"
@@ -129,6 +142,7 @@ jobs:
           BUILD_SYSTEM: ${{ inputs.build-system }}
           PYTHON_VERSIONS: ${{ inputs.python-versions }}
           EXTRAS: ${{ inputs.extras }}
+          RUNTIME_LOCK: ${{ inputs.runtime-lock }}
         run: |
           if [[ ! -e "pyproject.toml" ]]; then
             echo "::error::lock-format pylock requires a pyproject.toml or requirements.in"
@@ -167,6 +181,10 @@ jobs:
               "python-floor": os.environ["PYTHON_FLOOR"],
               "constraints": constraints,
           }
+          # The key is present only when set, so fingerprints of callers that leave runtime-lock off
+          # are unchanged.
+          if os.environ.get("RUNTIME_LOCK") == "true":
+              inputs["runtime-lock"] = True
           print(hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest())
           EOF
           )
@@ -177,6 +195,8 @@ jobs:
             changes="pylock.toml does not exist"
           elif [[ "$(sed -n 's/^# inputs-sha256: //p' pylock.toml | head -n1)" != "$inputs_hash" ]]; then
             changes="pylock.toml was compiled from different inputs"
+          elif [[ "$RUNTIME_LOCK" == "true" && ! -f pylock.runtime.toml ]]; then
+            changes="pylock.runtime.toml does not exist"
           elif [[ -n "$(find . -maxdepth 1 -name 'requirements-[0-9]*.txt' -print -quit)" ]]; then
             changes="requirements-<version>[-dev].txt files are present alongside pylock.toml"
           elif grep -Eqs "$BUILD_SH_REQUIREMENTS_INSTALL" bin/build.sh; then
