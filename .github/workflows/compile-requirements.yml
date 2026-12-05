@@ -722,9 +722,12 @@ jobs:
             echo "Changes to pip requirements or third-party licenses detected. Making a new commit..."
             git config user.name "howso-automation"
             git config user.email "support@howso.com"
-            # A project with no runtime dependencies has no license file
+            # A project with no runtime dependencies has no license file; the deletion of a tracked
+            # one is staged
             if compgen -G '*.txt' > /dev/null; then
               git add -- *.txt
+            else
+              git ls-files -z --deleted -- ':(glob)*.txt' | xargs -0 -r git rm --quiet --cached --
             fi
             if [[ "$LOCK_FORMAT" == "pylock" ]]; then
               git add pylock.toml
