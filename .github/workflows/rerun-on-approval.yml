@@ -1,5 +1,6 @@
 # Re-runs a pull request's build when a review approves it, so that the check-approval job in
-# that build sees the approval.
+# that build sees the approval. The build is re-run only when its latest run did not succeed and
+# the job named by the approval-job input failed; any other outcome is left alone.
 #
 # The calling job must grant `actions: write` (required for re-runs). Callers trigger it with
 #   on:
@@ -15,6 +16,11 @@ on:
         type: string
         required: false
         default: build-pr.yml
+      approval-job:
+        description: Job id in the caller's pull request build workflow that calls check-approval.yml
+        type: string
+        required: false
+        default: check-approval
 
 jobs:
   rerun-on-approval:
@@ -23,6 +29,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       WORKFLOW: ${{ inputs.workflow }}
+      APPROVAL_JOB: ${{ inputs.approval-job }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       REPO: ${{ github.repository }}
     steps:
@@ -39,5 +46,17 @@ jobs:
             echo "Run $id is $run_status${conclusion:+ ($conclusion)}; no re-run needed"
             exit 0
           fi
-          echo "Re-running run $id ($conclusion)"
+          # A reusable-workflow call job is named "<job id> / <job name in the called workflow>"
+          gate=""
+          while IFS=$'\t' read -r name job_conclusion; do
+            if [[ "$name" == "$APPROVAL_JOB" || "$name" == "$APPROVAL_JOB / "* ]]; then
+              gate=$job_conclusion
+            fi
+          done < <(gh api --paginate "repos/$REPO/actions/runs/$id/jobs?per_page=100" \
+            --jq '.jobs[] | [.name, .conclusion] | @tsv')
+          if [[ "$gate" != "failure" ]]; then
+            echo "::notice::Run $id ($conclusion) did not fail at $APPROVAL_JOB (${gate:-no such job}); no re-run needed"
+            exit 0
+          fi
+          echo "Re-running run $id: $APPROVAL_JOB failed"
           gh run rerun "$id" --repo "$REPO"
