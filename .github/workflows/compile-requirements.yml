@@ -197,6 +197,9 @@ jobs:
             changes="pylock.toml was compiled from different inputs"
           elif [[ "$RUNTIME_LOCK" == "true" && ! -f pylock.runtime.toml ]]; then
             changes="pylock.runtime.toml does not exist"
+          elif [[ "$RUNTIME_LOCK" == "true" \
+              && "$(sed -n 's/^# pylock-sha256: //p' pylock.runtime.toml | head -n1)" != "$(sha256sum pylock.toml | cut -d' ' -f1)" ]]; then
+            changes="pylock.runtime.toml does not match pylock.toml"
           elif [[ -n "$(find . -maxdepth 1 -name 'requirements-[0-9]*.txt' -print -quit)" ]]; then
             changes="requirements-<version>[-dev].txt files are present alongside pylock.toml"
           elif grep -Eqs "$BUILD_SH_REQUIREMENTS_INSTALL" bin/build.sh; then
@@ -361,12 +364,15 @@ jobs:
         if: needs.check-requirements.outputs.lock-format == 'pylock'
         run: |
           cat > "$RUNNER_TEMP/pylock_pins.py" <<'EOF'
+          #!/usr/bin/env -S uv run --script
+          # /// script
+          # requires-python = ">=3.11"
+          # dependencies = ["packaging"]
+          # ///
           import sys
+          import tomllib
 
-          try:
-              import tomllib
-          except ImportError:
-              from pip._vendor import tomli as tomllib
+          from packaging.markers import Marker
 
           # Usage: pylock_pins.py [--markers] LOCKFILE
           # Prints one pin per line for the packages of the pylock.toml-format LOCKFILE, reading only the
@@ -378,11 +384,6 @@ jobs:
           args = sys.argv[1:]
           with_markers = "--markers" in args
           lockfile = [arg for arg in args if arg != "--markers"][0]
-          if not with_markers:
-              try:
-                  from packaging.markers import Marker
-              except ImportError:
-                  from pip._vendor.packaging.markers import Marker
           with open(lockfile, "rb") as f:
               packages = tomllib.load(f).get("packages", [])
           for package in packages:
@@ -395,6 +396,7 @@ jobs:
               elif package["name"] != "pip" and (marker is None or Marker(marker).evaluate({"extra": ""})):
                   print(pin)
           EOF
+          chmod +x "$RUNNER_TEMP/pylock_pins.py"
 
       - name: Compile pylock.toml
         if: needs.check-requirements.outputs.lock-format == 'pylock'
@@ -440,7 +442,7 @@ jobs:
           if [[ "$RUNTIME_LOCK" == "true" ]]; then
             # pylock.runtime.toml holds only the runtime dependencies, each at the version pylock.toml
             # pins for the same markers
-            python "$RUNNER_TEMP/pylock_pins.py" --markers pylock.toml > "$RUNNER_TEMP/pylock-markers-pins.txt"
+            "$RUNNER_TEMP/pylock_pins.py" --markers pylock.toml > "$RUNNER_TEMP/pylock-markers-pins.txt"
             uv pip compile pyproject.toml --universal --python-version "$python_floor" "${index_args[@]}" \
               -c "$RUNNER_TEMP/pylock-markers-pins.txt" --upgrade -o pylock.runtime.toml \
               --custom-compile-command "uv pip compile pyproject.toml --universal --python-version $python_floor -c <pins from pylock.toml> -o pylock.runtime.toml"
@@ -448,6 +450,9 @@ jobs:
               echo "::error::pylock.runtime.toml contains the Artifactory access token; refusing to commit it"
               exit 1
             fi
+            # Record the pylock.toml this lock was derived from; the check-requirements job compares it
+            { echo "# pylock-sha256: $(sha256sum pylock.toml | cut -d' ' -f1)"; cat pylock.runtime.toml; } > pylock.runtime.toml.new
+            mv pylock.runtime.toml.new pylock.runtime.toml
             python - pylock.toml pylock.runtime.toml <<'EOF'
           import sys, tomllib
 
@@ -501,7 +506,9 @@ jobs:
           if [[ "$RUNTIME_LOCK" == "true" ]]; then
             license_lock=pylock.runtime.toml
           fi
-          "$venv_bin/python" "$RUNNER_TEMP/pylock_pins.py" "$license_lock" > "$RUNNER_TEMP/pylock-pins.txt"
+          # UV_PYTHON makes the helper evaluate markers for the license venv's interpreter without
+          # installing anything into that venv
+          UV_PYTHON="$venv_bin/python" "$RUNNER_TEMP/pylock_pins.py" "$license_lock" > "$RUNNER_TEMP/pylock-pins.txt"
           "$venv_bin/python" -m pip install -r "$RUNNER_TEMP/runtime.in" -c "$RUNNER_TEMP/pylock-pins.txt"
           # Do not include Howso software in the 3rd party license file
           "$venv_bin/python" -m pip uninstall amalgam-lang howso-engine howso-synthesizer howso-validator howso-validator-enterprise howso-visuals howso-openapi-client -y
