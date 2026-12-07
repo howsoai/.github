@@ -1,0 +1,51 @@
+name: Reusable WF - Check Approval
+
+on:
+  workflow_call:
+
+jobs:
+  check-approval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        if: github.event_name == 'pull_request_review' && github.event.review.state == 'approved'
+        with:
+          ref: ${{ github.head_ref || github.event.pull_request.head.ref }}
+          token: ${{ secrets.HOWSOAI_WORKFLOW_AUTOMATION_TOKEN }}
+
+      - name: Check if PR is approved
+        uses: actions/github-script@v9
+        with:
+          script: |
+            // Any APPROVED review passes the check. A later change request does not revoke an
+            // approval. Dismissed reviews have state DISMISSED and do not count. Merge gating
+            // is left to branch protection.
+            if (!context.payload.pull_request) {
+              core.setFailed('This workflow must run on a pull_request or pull_request_review event: no pull_request in the event payload');
+              return;
+            }
+
+            // `listReviews` pages at 30 by default, so `paginate` reads every page.
+            const reviews = await github.paginate(github.rest.pulls.listReviews, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.payload.pull_request.number,
+              per_page: 100
+            });
+
+            const approvers = [...new Set(
+              reviews.filter(review => review.state === 'APPROVED').map(review => review.user.login)
+            )];
+            if (approvers.length === 0) {
+              core.setFailed(`PR not yet approved, skipping build (checked ${reviews.length} reviews)`);
+            } else {
+              console.log(`PR has approval(s) from: ${approvers.join(', ')}`);
+            }
+
+      - name: Trigger build after approval
+        if: github.event_name == 'pull_request_review' && github.event.review.state == 'approved'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git commit --allow-empty -m "Trigger build after approval"
+          git push
