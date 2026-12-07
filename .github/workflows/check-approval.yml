@@ -34,7 +34,7 @@ jobs:
             });
 
             const approvers = [...new Set(
-              reviews.filter(review => review.state === 'APPROVED').map(review => review.user.login)
+              reviews.filter(review => review.state === 'APPROVED').map(review => review.user?.login ?? 'unknown')
             )];
             if (approvers.length === 0) {
               core.setFailed(`PR not yet approved, skipping build (checked ${reviews.length} reviews)`);
