@@ -1,0 +1,62 @@
+# Re-runs a pull request's build when a review approves it, so that the check-approval job in
+# that build sees the approval. The build is re-run only when its latest run did not succeed and
+# the job named by the approval-job input failed; any other outcome is left alone.
+#
+# The calling job must grant `actions: write` (required for re-runs). Callers trigger it with
+#   on:
+#     pull_request_review:
+#       types: [submitted]
+name: Reusable WF - Re-run on Approval
+
+on:
+  workflow_call:
+    inputs:
+      workflow:
+        description: File name of the caller's pull request build workflow
+        type: string
+        required: false
+        default: build-pr.yml
+      approval-job:
+        description: Job id in the caller's pull request build workflow that calls check-approval.yml
+        type: string
+        required: false
+        default: check-approval
+
+jobs:
+  rerun-on-approval:
+    if: github.event_name == 'pull_request_review' && github.event.review.state == 'approved'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      WORKFLOW: ${{ inputs.workflow }}
+      APPROVAL_JOB: ${{ inputs.approval-job }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Re-run the pull request build
+        run: |
+          run=$(gh api "repos/$REPO/actions/workflows/$WORKFLOW/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=1" \
+            --jq '.workflow_runs[0] // empty | [.id, .status, .conclusion] | @tsv')
+          if [[ -z "$run" ]]; then
+            echo "::notice::No $WORKFLOW run found for $HEAD_SHA; nothing to re-run"
+            exit 0
+          fi
+          IFS=$'\t' read -r id run_status conclusion <<< "$run"
+          if [[ "$run_status" != "completed" || "$conclusion" == "success" ]]; then
+            echo "Run $id is $run_status${conclusion:+ ($conclusion)}; no re-run needed"
+            exit 0
+          fi
+          # A reusable-workflow call job is named "<job id> / <job name in the called workflow>"
+          gate=""
+          while IFS=$'\t' read -r name job_conclusion; do
+            if [[ "$name" == "$APPROVAL_JOB" || "$name" == "$APPROVAL_JOB / "* ]]; then
+              gate=$job_conclusion
+            fi
+          done < <(gh api --paginate "repos/$REPO/actions/runs/$id/jobs?per_page=100" \
+            --jq '.jobs[] | [.name, .conclusion] | @tsv')
+          if [[ "$gate" != "failure" ]]; then
+            echo "::notice::Run $id ($conclusion) did not fail at $APPROVAL_JOB (${gate:-no such job}); no re-run needed"
+            exit 0
+          fi
+          echo "Re-running run $id: $APPROVAL_JOB failed"
+          gh run rerun "$id" --repo "$REPO"
