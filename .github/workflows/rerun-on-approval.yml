@@ -1,0 +1,43 @@
+# Re-runs a pull request's build when a review approves it, so that the check-approval job in
+# that build sees the approval.
+#
+# The calling job must grant `actions: write` (required for re-runs). Callers trigger it with
+#   on:
+#     pull_request_review:
+#       types: [submitted]
+name: Reusable WF - Re-run on Approval
+
+on:
+  workflow_call:
+    inputs:
+      workflow:
+        description: File name of the caller's pull request build workflow
+        type: string
+        required: false
+        default: build-pr.yml
+
+jobs:
+  rerun-on-approval:
+    if: github.event_name == 'pull_request_review' && github.event.review.state == 'approved'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      WORKFLOW: ${{ inputs.workflow }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Re-run the pull request build
+        run: |
+          run=$(gh api "repos/$REPO/actions/workflows/$WORKFLOW/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=1" \
+            --jq '.workflow_runs[0] // empty | [.id, .status, .conclusion] | @tsv')
+          if [[ -z "$run" ]]; then
+            echo "::notice::No $WORKFLOW run found for $HEAD_SHA; nothing to re-run"
+            exit 0
+          fi
+          IFS=$'\t' read -r id run_status conclusion <<< "$run"
+          if [[ "$run_status" != "completed" || "$conclusion" == "success" ]]; then
+            echo "Run $id is $run_status${conclusion:+ ($conclusion)}; no re-run needed"
+            exit 0
+          fi
+          echo "Re-running run $id ($conclusion)"
+          gh run rerun "$id" --repo "$REPO"
