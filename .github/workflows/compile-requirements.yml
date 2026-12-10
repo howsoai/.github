@@ -512,7 +512,7 @@ jobs:
           "$venv_bin/python" -m pip install -r "$RUNNER_TEMP/runtime.in" -c "$RUNNER_TEMP/pylock-pins.txt"
           # Do not include Howso software in the 3rd party license file
           "$venv_bin/python" -m pip uninstall amalgam-lang howso-engine howso-synthesizer howso-validator howso-validator-enterprise howso-visuals howso-openapi-client -y
-          "$venv_bin/python" -m pip install pip-licenses
+          "$venv_bin/python" -m pip install "pip-licenses<6"
           "$venv_bin/pip-licenses" --with-authors --with-urls --with-license-file --with-description --format=plain-vertical > ./LICENSE-3RD-PARTY.txt
 
       - name: List Python versions
@@ -662,7 +662,7 @@ jobs:
           "$venv_bin/python" -m pip install -r "$requirements" --no-deps
           # Do not include Howso software in the 3rd party license file
           "$venv_bin/python" -m pip uninstall amalgam-lang howso-engine howso-synthesizer howso-validator howso-validator-enterprise howso-visuals howso-openapi-client -y
-          "$venv_bin/python" -m pip install pip-licenses
+          "$venv_bin/python" -m pip install "pip-licenses<6"
           "$venv_bin/pip-licenses" --with-authors --with-urls --with-license-file --with-description --format=plain-vertical > ./LICENSE-3RD-PARTY.txt
 
       - name: Set up Python
@@ -708,7 +708,7 @@ jobs:
           fi
           # Do not include Howso software in the 3rd party license file
           pip uninstall amalgam-lang howso-engine howso-synthesizer howso-validator howso-validator-enterprise howso-visuals howso-openapi-client -y
-          pip install pip-licenses
+          pip install "pip-licenses<6"
           hatch run licenses:licenses
           sed -i 's/^[^ ]*\/site-packages\///' LICENSE-3RD-PARTY.txt
 
