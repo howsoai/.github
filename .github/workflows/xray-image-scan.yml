@@ -1,0 +1,197 @@
+name: "Reusable Workflow - Xray Image Scan"
+
+on:
+  workflow_call:
+    inputs:
+      images:
+        description: Newline-separated image references pinned by digest, in the form registry/repository@sha256:digest.
+        type: string
+        required: true
+      build-name:
+        description: The build name to publish and scan.
+        type: string
+        required: true
+      build-number:
+        description: The build number to publish and scan. The workflow appends the run attempt, so a re-run gets its own build.
+        type: string
+        required: true
+      artifactory-repository:
+        description: The Artifactory repository key that backs the images' registry.
+        type: string
+        required: false
+        default: docker-edge
+    secrets:
+      JFROG_URL:
+        description: The JFrog platform URL.
+        required: true
+      ARTIFACTORY_ACCESS_USER:
+        description: The Artifactory user name.
+        required: true
+      ARTIFACTORY_ACCESS_TOKEN:
+        description: The Artifactory access token.
+        required: true
+
+jobs:
+
+  xray-image-scan:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      JFROG_CLI_BUILD_NAME: ${{ inputs.build-name }}
+      # Xray caches build scan results per build name and number; a distinct number per attempt
+      # keeps a re-run from reusing an earlier attempt's build-info or verdict.
+      JFROG_CLI_BUILD_NUMBER: ${{ inputs.build-number }}-${{ github.run_attempt }}
+    steps:
+
+      - name: Parse images
+        id: images
+        env:
+          IMAGES: ${{ inputs.images }}
+        run: |
+          # Normalize the input to one reference per line and validate each one. Blank lines are skipped so that
+          # a caller whose list includes an empty build output still scans the other images.
+          pattern='^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$'
+          list=""
+          registry=""
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line//$'\r'/}"
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            if [[ -z "$line" ]]; then
+              continue
+            fi
+            if [[ ! "$line" =~ $pattern ]]; then
+              echo "::error::Invalid image reference (expected registry/repository@sha256:<64 lowercase hex>): $line"
+              exit 1
+            fi
+            if grep -qxF -- "$line" <<< "$list"; then
+              echo "::error::Image listed more than once (duplicate reference): $line"
+              exit 1
+            fi
+            host="${line%%/*}"
+            if [[ -z "$registry" ]]; then
+              registry="$host"
+            elif [[ "$host" != "$registry" ]]; then
+              echo "::error::All images must use one registry; found $registry and $host"
+              exit 1
+            fi
+            list="${list:+$list$'\n'}$line"
+          done <<< "$IMAGES"
+          if [[ -z "$list" ]]; then
+            echo "::error::There are no images to scan"
+            exit 1
+          fi
+          delimiter="EOF_$(openssl rand -hex 16)"
+          {
+            echo "registry=$registry"
+            echo "list<<$delimiter"
+            echo "$list"
+            echo "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # The action's built-in default CLI can't parse the current Xray backend's scan response, so this tracks the
+      # latest CLI.
+      - name: Set up JFrog CLI
+        uses: jfrog/setup-jfrog-cli@v4
+        env:
+          JF_URL: ${{ secrets.JFROG_URL }}
+        with:
+          version: latest
+          oidc-provider-name: setup-jfrog-cli
+          disable-auto-build-publish: true
+          disable-job-summary: true
+
+      - name: Log in to the registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ steps.images.outputs.registry }}
+          username: ${{ secrets.ARTIFACTORY_ACCESS_USER }}
+          password: ${{ secrets.ARTIFACTORY_ACCESS_TOKEN }}
+
+      - name: Tag images by digest
+        env:
+          IMAGE_LIST: ${{ steps.images.outputs.list }}
+          ARTIFACTORY_REPOSITORY: ${{ inputs.artifactory-repository }}
+        run: |
+          # Build-info creation looks images up by tag, not digest, so each image gets a tag unique to this run
+          # attempt that is created from the pushed digest. The tag must resolve back to the same digest before the
+          # image is added to the build.
+          # The list is read from fd 3 so that commands in the loop cannot consume it from stdin.
+          n=0
+          while IFS= read -r ref <&3; do
+            n=$((n + 1))
+            repo="${ref%%@*}"
+            hex="${ref#*@sha256:}"
+            tag="xray-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${hex:0:12}"
+            file="$RUNNER_TEMP/image-$n.txt"
+            docker buildx imagetools create --prefer-index=false -t "$repo:$tag" "$ref"
+            observed="$(docker buildx imagetools inspect "$repo:$tag" --format '{{json .Manifest}}' | jq -r .digest)"
+            if [[ "$observed" != "sha256:$hex" ]]; then
+              echo "::error::Tag $repo:$tag resolves to $observed, expected sha256:$hex"
+              exit 1
+            fi
+            echo "$repo:$tag@sha256:$hex" > "$file"
+            jf rt build-docker-create "$ARTIFACTORY_REPOSITORY" --image-file="$file"
+          done 3<<< "$IMAGE_LIST"
+
+      - name: Collect build environment
+        run: |
+          jf rt build-collect-env
+          jf rt build-add-git
+
+      - name: Check build-info digests
+        env:
+          IMAGE_LIST: ${{ steps.images.outputs.list }}
+        run: |
+          # The build-info must record the exact pushed digest of every image. A dry-run publish prints the build-info
+          # that would be published; only stdout is captured because the CLI logs to stderr.
+          info="$RUNNER_TEMP/build-info.json"
+          jf rt build-publish --dry-run > "$info"
+          if [[ ! -s "$info" ]] || ! jq -e . "$info" > /dev/null; then
+            echo "::error::The dry-run build-info is empty or is not valid JSON"
+            exit 1
+          fi
+          missing=0
+          # The list is read from fd 3 so that commands in the loop cannot consume it from stdin.
+          while IFS= read -r ref <&3; do
+            hex="${ref#*@sha256:}"
+            if ! jq -e --arg hex "$hex" '[.modules[]?.artifacts[]?.sha256] | index($hex) != null' "$info" > /dev/null; then
+              echo "::error::The build-info does not record the digest of $ref"
+              missing=1
+            fi
+          done 3<<< "$IMAGE_LIST"
+          exit "$missing"
+
+      - name: Publish build-info
+        run: jf rt build-publish
+
+      - name: Scan images locally
+        env:
+          IMAGE_LIST: ${{ steps.images.outputs.list }}
+        run: |
+          # Each image is scanned under a local tag because the JFrog CLI reports no findings for a digest reference
+          # (jfrog/jfrog-cli-security#331). This scan applies no watch and serves as evidence. Each image is removed
+          # after its scan to free disk before the next one is pulled.
+          # The list is read from fd 3 so that commands in the loop cannot consume it from stdin.
+          n=0
+          while IFS= read -r ref <&3; do
+            n=$((n + 1))
+            docker pull "$ref"
+            docker tag "$ref" "xray-scan:$n"
+            jf docker scan "xray-scan:$n"
+            docker image rm "xray-scan:$n" "$ref"
+          done 3<<< "$IMAGE_LIST"
+
+      # Evaluates the published build-info against the configured Xray watches and fails the job on violations.
+      - name: Scan build
+        run: jf build-scan
