@@ -1,0 +1,93 @@
+name: "Reusable Workflow - Xray Image Scan"
+
+on:
+  workflow_call:
+    inputs:
+      images:
+        description: Newline-separated image references pinned by digest, in the form registry/repository@sha256:digest.
+        type: string
+        required: true
+      build-name:
+        description: The build name to publish and scan.
+        type: string
+        required: true
+      build-number:
+        description: The build number to publish and scan.
+        type: string
+        required: true
+      artifactory-repository:
+        description: The Artifactory repository key that backs the images' registry.
+        type: string
+        required: false
+        default: docker-edge
+    secrets:
+      JFROG_URL:
+        description: The JFrog platform URL.
+        required: true
+      ARTIFACTORY_ACCESS_USER:
+        description: The Artifactory user name.
+        required: true
+      ARTIFACTORY_ACCESS_TOKEN:
+        description: The Artifactory access token.
+        required: true
+
+jobs:
+
+  xray-image-scan:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      JFROG_CLI_BUILD_NAME: ${{ inputs.build-name }}
+      JFROG_CLI_BUILD_NUMBER: ${{ inputs.build-number }}
+    steps:
+
+      - name: Parse images
+        id: images
+        env:
+          IMAGES: ${{ inputs.images }}
+        run: |
+          # Normalize the input to one reference per line and validate each one. Blank lines are skipped so that
+          # a caller whose list includes an empty build output still scans the other images.
+          pattern='^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$'
+          list=""
+          registry=""
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line//$'\r'/}"
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            if [[ -z "$line" ]]; then
+              continue
+            fi
+            if [[ ! "$line" =~ $pattern ]]; then
+              echo "::error::Invalid image reference (expected registry/repository@sha256:<64 lowercase hex>): $line"
+              exit 1
+            fi
+            if grep -qxF -- "$line" <<< "$list"; then
+              echo "::error::Image listed more than once (duplicate reference): $line"
+              exit 1
+            fi
+            host="${line%%/*}"
+            if [[ -z "$registry" ]]; then
+              registry="$host"
+            elif [[ "$host" != "$registry" ]]; then
+              echo "::error::All images must use one registry; found $registry and $host"
+              exit 1
+            fi
+            list="${list:+$list$'\n'}$line"
+          done <<< "$IMAGES"
+          if [[ -z "$list" ]]; then
+            echo "::error::There are no images to scan"
+            exit 1
+          fi
+          delimiter="EOF_$(openssl rand -hex 16)"
+          {
+            echo "registry=$registry"
+            echo "list<<$delimiter"
+            echo "$list"
+            echo "$delimiter"
+          } >> "$GITHUB_OUTPUT"
