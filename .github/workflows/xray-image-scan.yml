@@ -124,8 +124,9 @@ jobs:
           # Build-info creation looks images up by tag, not digest, so each image gets a tag unique to this run
           # attempt that is created from the pushed digest. The tag must resolve back to the same digest before the
           # image is added to the build.
+          # The list is read from fd 3 so that commands in the loop cannot consume it from stdin.
           n=0
-          while IFS= read -r ref; do
+          while IFS= read -r ref <&3; do
             n=$((n + 1))
             repo="${ref%%@*}"
             hex="${ref#*@sha256:}"
@@ -139,7 +140,7 @@ jobs:
             fi
             echo "$repo:$tag@sha256:$hex" > "$file"
             jf rt build-docker-create "$ARTIFACTORY_REPOSITORY" --image-file="$file"
-          done <<< "$IMAGE_LIST"
+          done 3<<< "$IMAGE_LIST"
 
       - name: Collect build environment
         run: |
@@ -159,13 +160,14 @@ jobs:
             exit 1
           fi
           missing=0
-          while IFS= read -r ref; do
+          # The list is read from fd 3 so that commands in the loop cannot consume it from stdin.
+          while IFS= read -r ref <&3; do
             hex="${ref#*@sha256:}"
             if ! jq -e --arg hex "$hex" '[.modules[]?.artifacts[]?.sha256] | index($hex) != null' "$info" > /dev/null; then
               echo "::error::The build-info does not record the digest of $ref"
               missing=1
             fi
-          done <<< "$IMAGE_LIST"
+          done 3<<< "$IMAGE_LIST"
           exit "$missing"
 
       - name: Publish build-info
@@ -178,14 +180,15 @@ jobs:
           # Each image is scanned under a local tag because the JFrog CLI reports no findings for a digest reference
           # (jfrog/jfrog-cli-security#331). This scan applies no watch and serves as evidence. Each image is removed
           # after its scan to free disk before the next one is pulled.
+          # The list is read from fd 3 so that commands in the loop cannot consume it from stdin.
           n=0
-          while IFS= read -r ref; do
+          while IFS= read -r ref <&3; do
             n=$((n + 1))
             docker pull "$ref"
             docker tag "$ref" "xray-scan:$n"
             jf docker scan "xray-scan:$n"
             docker image rm "xray-scan:$n" "$ref"
-          done <<< "$IMAGE_LIST"
+          done 3<<< "$IMAGE_LIST"
 
       # Evaluates the published build-info against the configured Xray watches and fails the job on violations.
       - name: Scan build
