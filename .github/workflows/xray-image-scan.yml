@@ -140,3 +140,33 @@ jobs:
             echo "$repo:$tag@sha256:$hex" > "$file"
             jf rt build-docker-create "$ARTIFACTORY_REPOSITORY" --image-file="$file"
           done <<< "$IMAGE_LIST"
+
+      - name: Collect build environment
+        run: |
+          jf rt build-collect-env
+          jf rt build-add-git
+
+      - name: Check build-info digests
+        env:
+          IMAGE_LIST: ${{ steps.images.outputs.list }}
+        run: |
+          # The build-info must record the exact pushed digest of every image. A dry-run publish prints the build-info
+          # that would be published; only stdout is captured because the CLI logs to stderr.
+          info="$RUNNER_TEMP/build-info.json"
+          jf rt build-publish --dry-run > "$info"
+          if [[ ! -s "$info" ]] || ! jq -e . "$info" > /dev/null; then
+            echo "::error::The dry-run build-info is empty or is not valid JSON"
+            exit 1
+          fi
+          missing=0
+          while IFS= read -r ref; do
+            hex="${ref#*@sha256:}"
+            if ! jq -e --arg hex "$hex" '[.modules[]?.artifacts[]?.sha256] | index($hex) != null' "$info" > /dev/null; then
+              echo "::error::The build-info does not record the digest of $ref"
+              missing=1
+            fi
+          done <<< "$IMAGE_LIST"
+          exit "$missing"
+
+      - name: Publish build-info
+        run: jf rt build-publish
