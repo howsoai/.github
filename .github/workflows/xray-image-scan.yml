@@ -91,3 +91,52 @@ jobs:
             echo "$list"
             echo "$delimiter"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # The action's built-in default CLI can't parse the current Xray backend's scan response, so this tracks the
+      # latest CLI.
+      - name: Set up JFrog CLI
+        uses: jfrog/setup-jfrog-cli@v4
+        env:
+          JF_URL: ${{ secrets.JFROG_URL }}
+        with:
+          version: latest
+          oidc-provider-name: setup-jfrog-cli
+          disable-auto-build-publish: true
+          disable-job-summary: true
+
+      - name: Log in to the registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ steps.images.outputs.registry }}
+          username: ${{ secrets.ARTIFACTORY_ACCESS_USER }}
+          password: ${{ secrets.ARTIFACTORY_ACCESS_TOKEN }}
+
+      - name: Tag images by digest
+        env:
+          IMAGE_LIST: ${{ steps.images.outputs.list }}
+          ARTIFACTORY_REPOSITORY: ${{ inputs.artifactory-repository }}
+        run: |
+          # Build-info creation looks images up by tag, not digest, so each image gets a tag unique to this run
+          # attempt that is created from the pushed digest. The tag must resolve back to the same digest before the
+          # image is added to the build.
+          n=0
+          while IFS= read -r ref; do
+            n=$((n + 1))
+            repo="${ref%%@*}"
+            hex="${ref#*@sha256:}"
+            tag="xray-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${hex:0:12}"
+            file="$RUNNER_TEMP/image-$n.txt"
+            docker buildx imagetools create --prefer-index=false -t "$repo:$tag" "$ref"
+            observed="$(docker buildx imagetools inspect "$repo:$tag" --format '{{json .Manifest}}' | jq -r .digest)"
+            if [[ "$observed" != "sha256:$hex" ]]; then
+              echo "::error::Tag $repo:$tag resolves to $observed, expected sha256:$hex"
+              exit 1
+            fi
+            echo "$repo:$tag@sha256:$hex" > "$file"
+            jf rt build-docker-create "$ARTIFACTORY_REPOSITORY" --image-file="$file"
+          done <<< "$IMAGE_LIST"
