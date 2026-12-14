@@ -12,7 +12,7 @@ on:
         type: string
         required: true
       build-number:
-        description: The build number to publish and scan.
+        description: The build number to publish and scan. The workflow appends the run attempt, so a re-run gets its own build.
         type: string
         required: true
       artifactory-repository:
@@ -43,7 +43,9 @@ jobs:
       id-token: write
     env:
       JFROG_CLI_BUILD_NAME: ${{ inputs.build-name }}
-      JFROG_CLI_BUILD_NUMBER: ${{ inputs.build-number }}
+      # Xray caches build scan results per build name and number; a distinct number per attempt
+      # keeps a re-run from reusing an earlier attempt's build-info or verdict.
+      JFROG_CLI_BUILD_NUMBER: ${{ inputs.build-number }}-${{ github.run_attempt }}
     steps:
 
       - name: Parse images
